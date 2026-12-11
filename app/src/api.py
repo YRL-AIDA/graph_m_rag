@@ -3485,7 +3485,30 @@ ANSWER:"""
                 # Evidence gate: decide whether retrieved context plausibly
                 # contains the answer. When evidence is present, the model must
                 # answer instead of refusing (over-abstention is the top error).
-                evidence_present = _evidence_present(question, answers, top_retrieval_score)
+                #
+                # Two INDEPENDENT switches drive the prompt-level refusal
+                # machinery, so the ablation can isolate each mechanism:
+                #
+                #   use_evidence_gate (default True)
+                #       The predicate-E decision itself. When False the gate is
+                #       forced off, so the model always receives the neutral
+                #       "if not found, refuse" rule and is never told that
+                #       evidence is present.
+                #
+                #   use_recheck (default True)
+                #       The [RE-CHECK] second-pass regeneration that fires when
+                #       the model refuses despite strong evidence. Independent of
+                #       use_evidence_gate: setting it False keeps the predicate-E
+                #       prompt branch but never re-prompts.
+                #
+                # Defaults True/True preserve every published result
+                # byte-for-byte.
+                _gate_enabled = getattr(request, 'use_evidence_gate', True)
+                _recheck_enabled = getattr(request, 'use_recheck', True)
+                evidence_present = (
+                    _evidence_present(question, answers, top_retrieval_score)
+                    if _gate_enabled else False
+                )
                 answerability_rule = (
                     "2. The retrieved context contains information relevant to this "
                     "question. Answer it using the context, even if the evidence is "
@@ -3580,7 +3603,10 @@ Why: Row 'Total debt to total assets' has value 0.192, NOT 0.1264 (which is 'Cur
                         # Anti-abstention: if the evidence gate says the context
                         # contains the answer but the model refused, regenerate
                         # once with an explicit instruction to answer.
-                        if _is_refusal_answer(llm_answer) and evidence_present:
+                        if (_is_refusal_answer(llm_answer)
+                                and evidence_present
+                                and _gate_enabled
+                                and _recheck_enabled):
                             logger.info(
                                 "Model abstained despite evidence present "
                                 "(top_score=%.3f); forcing a second answer attempt",

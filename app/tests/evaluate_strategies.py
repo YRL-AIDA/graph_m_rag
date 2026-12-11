@@ -477,6 +477,61 @@ def _normalize_pred(pred: str, expected_answer: str, answer_format: str) -> str:
 #                           with eval_acc_and_f1 + show_results-style breakdown)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Refusal-gating metadata (Gate / Recheck axes)
+# ---------------------------------------------------------------------------
+#
+# The refusal-gating grid (smaller_refusal_gating_grid_test.py) writes two extra
+# booleans on every result row:
+#
+#     gate      use_evidence_gate   Predicate E
+#     recheck   use_recheck         [RE-CHECK] second-pass regeneration
+#
+# Older grids do not write them. Missing values must NOT be reported as "OFF":
+# that would silently relabel every published run as ungated. Presence is
+# therefore tracked separately, with the cell name (which follows the
+# G<gate><recheck> convention) as a fallback.
+
+def gating_from_results(results: List[dict]) -> Dict[str, Any]:
+    """Recover the (gate, recheck) setting of a run and how it was obtained."""
+    rows = [r for r in results if isinstance(r, dict)]
+
+    gate = None
+    recheck = None
+    for r in rows:
+        if gate is None and isinstance(r.get("gate"), bool):
+            gate = r["gate"]
+        if recheck is None and isinstance(r.get("recheck"), bool):
+            recheck = r["recheck"]
+        if gate is not None and recheck is not None:
+            break
+
+    source = "row" if (gate is not None or recheck is not None) else "none"
+    fired = [r for r in rows if r.get("gate_fired") is True]
+
+    return {
+        "gate": gate,
+        "recheck": recheck,
+        "source": source,
+        "gate_fired_rows": len(fired),
+        "gate_fired_answerable": sum(
+            1 for r in fired
+            if not str(r.get("answer", "")).startswith("Not answerable")),
+    }
+
+
+def gating_label_from_name(name: str) -> Optional[Tuple[bool, bool]]:
+    """Decode a ``G<gate><recheck>`` cell name into (gate, recheck).
+
+    Returns None when the name does not follow the convention, so ordinary
+    strategy names ("baseline", "structural_reranker") are untouched.
+    """
+    m = re.fullmatch(r"[Gg]([01])([01])", str(name).strip())
+    if not m:
+        return None
+    return bool(int(m.group(1))), bool(int(m.group(2)))
+
+
 def evaluate_strategy(
     results: List[dict],
     ground_truth_map: dict,
@@ -674,6 +729,50 @@ def evaluate_strategy(
         if hits > 0:
             ev_any += 1
 
+    # --- Refusal-gating axes ------------------------------------------
+    # Read the Gate/Recheck flags the run recorded; fall back to the
+    # G<gate><recheck> cell name when the run predates those fields.
+    _gating = gating_from_results(results)
+    if _gating["gate"] is None or _gating["recheck"] is None:
+        from_name = gating_label_from_name(strategy_name)
+        if from_name is not None:
+            if _gating["gate"] is None:
+                _gating["gate"] = from_name[0]
+            if _gating["recheck"] is None:
+                _gating["recheck"] = from_name[1]
+            _gating["source"] = "name"
+
+    # --- Abstention calibration ---------------------------------------
+    # The reviewers asked for the trade-off between abstention and
+    # over-refusal, so report both sides rather than one aggregate.
+    answerable = [s for s in scored_samples
+                  if str(s.get("answer", "")) != "Not answerable"]
+    unanswerable = unans
+
+    def _is_refusal(s: dict) -> bool:
+        return str(s.get("pred", "")).startswith("Not answerable")
+
+    ans_acc, _ = eval_acc_and_f1(answerable)
+    false_refusals = sum(1 for s in answerable if _is_refusal(s))
+    correct_refusals = sum(1 for s in unanswerable if _is_refusal(s))
+    answered_count = sum(1 for s in scored_samples if not _is_refusal(s))
+
+    false_refusal_rate = (
+        false_refusals / len(answerable) if answerable else 0.0
+    )
+    refusal_recall = (
+        correct_refusals / len(unanswerable) if unanswerable else 0.0
+    )
+    hallucination_rate = (
+        1.0 - refusal_recall if unanswerable else 0.0
+    )
+    # Precision of the refusals the system actually made: of every abstention,
+    # how many were on genuinely unanswerable questions.
+    refusal_precision = (
+        correct_refusals / (correct_refusals + false_refusals)
+        if (correct_refusals + false_refusals) else 0.0
+    )
+
     # --- Per-question breakdown (lightweight) ---
     per_question: List[Dict[str, Any]] = []
     for s in scored_samples:
@@ -728,12 +827,113 @@ def evaluate_strategy(
         "by_source": by_source,
         "by_doc_type": by_doc_type,
         "per_question": per_question,
+        # --- refusal-gating axes (Gate / Recheck) -------------------------
+        "gate": _gating["gate"],
+        "recheck": _gating["recheck"],
+        "gating_source": _gating["source"],
+        "gate_fired_rows": _gating["gate_fired_rows"],
+        "gate_fired_answerable": _gating["gate_fired_answerable"],
+        # --- abstention calibration --------------------------------------
+        # These make the over-refusal cost explicit instead of hiding it
+        # behind a single "unanswerable accuracy" number.
+        "answerable_acc": round(ans_acc, 3),
+        "false_refusal_rate": round(false_refusal_rate, 3),
+        "refusal_recall": round(refusal_recall, 3),
+        "hallucination_rate": round(hallucination_rate, 3),
+        "refusal_precision": round(refusal_precision, 3),
+        "answered": answered_count,
     }
 
 
 # ---------------------------------------------------------------------------
 # Report generation
 # ---------------------------------------------------------------------------
+
+def gating_factorial_summary(metrics_list: List[Dict[str, Any]]) -> List[str]:
+    """Explain the Gate x Recheck factorial if the run set contains one.
+
+    Detects the four ``G<gate><recheck>`` cells and reports the main effects of
+    each mechanism, which is what Reviewers 1 and 3 actually asked for. Output
+    is plain text lines so both the text report and stdout can reuse it.
+    """
+    by_combo: Dict[Tuple[bool, bool], Dict[str, Any]] = {}
+    for m in metrics_list:
+        gate, recheck = m.get("gate"), m.get("recheck")
+        if isinstance(gate, bool) and isinstance(recheck, bool):
+            by_combo[(gate, recheck)] = m
+
+    if len(by_combo) < 4:
+        return []
+
+    lines = [
+        "",
+        "=" * 78,
+        "  GATE x RECHECK FACTORIAL (main effects)",
+        "=" * 78,
+        f"  {'Gate':<6}{'Recheck':<9}{'Acc%':>8}{'AnsAcc%':>10}"
+        f"{'FalseRef%':>11}{'RefRecall%':>12}{'Halluc%':>9}{'n':>6}",
+        "-" * 78,
+    ]
+    for (gate, recheck) in sorted(by_combo, reverse=True):
+        m = by_combo[(gate, recheck)]
+        lines.append(
+            f"  {'ON' if gate else 'OFF':<6}{'ON' if recheck else 'OFF':<9}"
+            f"{m['accuracy']:>8.1f}{m.get('answerable_acc', 0) * 100:>10.1f}"
+            f"{m.get('false_refusal_rate', 0) * 100:>11.1f}"
+            f"{m.get('refusal_recall', 0) * 100:>12.1f}"
+            f"{m.get('hallucination_rate', 0) * 100:>9.1f}"
+            f"{m['scored']:>6}"
+        )
+
+    # Main effects: average over the other factor's levels.
+    def eff(field: str, axis: str) -> Optional[float]:
+        on = [v for (g, r), v in by_combo.items()
+              if (g if axis == "gate" else r)]
+        off = [v for (g, r), v in by_combo.items()
+               if not (g if axis == "gate" else r)]
+        if not on or not off:
+            return None
+        diff = (sum(x.get(field, 0) for x in on) / len(on)
+                - sum(x.get(field, 0) for x in off) / len(off))
+        # `accuracy` is stored in percent (e.g. 52.6); the calibration fields
+        # are stored as 0-1 proportions. Scale accordingly so every main effect
+        # is reported in percentage points.
+        return diff if field == "accuracy" else diff * 100
+
+    lines.append("-" * 78)
+    for field, label in [("refusal_recall", "refusal recall"),
+                         ("false_refusal_rate", "false-refusal rate"),
+                         ("hallucination_rate", "hallucination rate"),
+                         ("accuracy", "accuracy")]:
+        g = eff(field, "gate")
+        r = eff(field, "recheck")
+        if g is None or r is None:
+            continue
+        lines.append(
+            f"  main effect on {label:<20} "
+            f"Gate {g:+6.2f} pp   Recheck {r:+6.2f} pp")
+    lines.append("=" * 78)
+    lines.append(
+        "  A large Gate effect with a near-zero Recheck effect means the")
+    lines.append(
+        "  published refusal gain came from predicate E, not [RE-CHECK].")
+    lines.append("")
+    return lines
+
+
+def _gating_cell(m: Dict[str, Any], field_name: str) -> str:
+    """Render a Gate/Recheck value as ON / OFF / '?' (unknown).
+
+    Unknown is rendered distinctly from OFF: a run that never recorded the flag
+    must not look like an intentionally ungated run.
+    """
+    v = m.get(field_name)
+    if v is True:
+        return "ON"
+    if v is False:
+        return "OFF"
+    return "?"
+
 
 def write_text_report(
     path: str,
@@ -754,22 +954,49 @@ def write_text_report(
 
     sorted_metrics = sort_strategies(metrics_list, sort_by=sort_by)
 
-    header = (
-        f" {'Rank':<5} {'Strategy':<30} {'Acc%':>7} {'F1':>7} "
-        f"{'Corr':>6} {'Scored':>6} {'Err':>5} {'Time':>6}"
-    )
-    lines.append(header)
-    lines.append("-" * 74)
+    has_gating = any(m.get("gating_source") not in (None, "none")
+                     for m in sorted_metrics)
 
-    for i, m in enumerate(sorted_metrics):
-        err_mark = f"{m['errors']}" if m["errors"] else "-"
-        line = (
-            f" {i + 1:<5} {m['name']:<30} "
-            f"{m['accuracy']:>6.1f}% {m['f1']:>6.3f} "
-            f"{m['correct']:>5}/{m['scored']:<5} "
-            f"{err_mark:>5} {m['avg_elapsed']:>5.1f}s"
+    if has_gating:
+        header = (
+            f" {'Rank':<5} {'Strategy':<24} {'Gate':>5} {'Rechk':>6} "
+            f"{'Acc%':>7} {'F1':>6} {'AnsAcc%':>8} {'FalseRef%':>10} "
+            f"{'RefRec%':>8} {'Halluc%':>8} {'Time':>6}"
         )
-        lines.append(line)
+        lines.append(header)
+        lines.append("-" * 104)
+        for i, m in enumerate(sorted_metrics):
+            line = (
+                f" {i + 1:<5} {m['name']:<24} "
+                f"{_gating_cell(m, 'gate'):>5} {_gating_cell(m, 'recheck'):>6} "
+                f"{m['accuracy']:>6.1f}% {m['f1']:>6.3f} "
+                f"{m.get('answerable_acc', 0) * 100:>7.1f}% "
+                f"{m.get('false_refusal_rate', 0) * 100:>9.1f}% "
+                f"{m.get('refusal_recall', 0) * 100:>7.1f}% "
+                f"{m.get('hallucination_rate', 0) * 100:>7.1f}% "
+                f"{m['avg_elapsed']:>5.1f}s"
+            )
+            lines.append(line)
+    else:
+        header = (
+            f" {'Rank':<5} {'Strategy':<30} {'Acc%':>7} {'F1':>7} "
+            f"{'Corr':>6} {'Scored':>6} {'Err':>5} {'Time':>6}"
+        )
+        lines.append(header)
+        lines.append("-" * 74)
+
+        for i, m in enumerate(sorted_metrics):
+            err_mark = f"{m['errors']}" if m["errors"] else "-"
+            line = (
+                f" {i + 1:<5} {m['name']:<30} "
+                f"{m['accuracy']:>6.1f}% {m['f1']:>6.3f} "
+                f"{m['correct']:>5}/{m['scored']:<5} "
+                f"{err_mark:>5} {m['avg_elapsed']:>5.1f}s"
+            )
+            lines.append(line)
+
+    # --- Gate x Recheck factorial (only when all four cells are present) ---
+    lines.extend(gating_factorial_summary(sorted_metrics))
 
     lines.append("")
     lines.append(sep)
@@ -808,6 +1035,24 @@ def write_text_report(
             f"of evidence pages retrieved "
             f"(any-evidence {m.get('evidence_any_present', 0):.3f})"
         )
+        # --- refusal-gating / calibration block ---------------------------
+        if m.get("gating_source") not in (None, "none") or m.get(
+                "unanswerable_count"):
+            lines.append(
+                f"  Gating: Gate={_gating_cell(m, 'gate')} "
+                f"Recheck={_gating_cell(m, 'recheck')} "
+                f"(source: {m.get('gating_source', 'none')})"
+                + (f", gate fired on {m['gate_fired_rows']} rows"
+                   f" ({m.get('gate_fired_answerable', 0)} answerable)"
+                   if m.get("gate_fired_rows") else "")
+            )
+            lines.append(
+                f"  Calibration: answerable_acc={m.get('answerable_acc', 0):.3f}  "
+                f"false_refusal={m.get('false_refusal_rate', 0):.3f}  "
+                f"refusal_precision={m.get('refusal_precision', 0):.3f}  "
+                f"refusal_recall={m.get('refusal_recall', 0):.3f}  "
+                f"hallucination={m.get('hallucination_rate', 0):.3f}"
+            )
         if m.get("errors"):
             lines.append(
                 f"  Generation errors: {m['errors']} of {m['total']} "
@@ -926,12 +1171,24 @@ def write_html_report(
             if m["errors"]
             else "<td style=\"text-align:right;color:#999\">–</td>"
         )
+        gate_cell = _gating_cell(m, "gate")
+        rechk_cell = _gating_cell(m, "recheck")
+
+        def _gcls(v: str) -> str:
+            return {"ON": "g-on", "OFF": "g-off"}.get(v, "g-unk")
+
         table_rows += f"""
         <tr style="background:{rb}">
           <td style="text-align:right">{i + 1}</td>
           <td><strong>{m['name']}{medal}</strong></td>
+          <td class="{_gcls(gate_cell)}">{gate_cell}</td>
+          <td class="{_gcls(rechk_cell)}">{rechk_cell}</td>
           <td style="text-align:right"><strong>{m['accuracy']}%</strong></td>
           <td style="text-align:right">{m['f1']:.3f}</td>
+          <td style="text-align:right">{m.get('answerable_acc', 0) * 100:.1f}%</td>
+          <td style="text-align:right">{m.get('false_refusal_rate', 0) * 100:.1f}%</td>
+          <td style="text-align:right">{m.get('refusal_recall', 0) * 100:.1f}%</td>
+          <td style="text-align:right">{m.get('hallucination_rate', 0) * 100:.1f}%</td>
           <td style="text-align:right">{m['correct']}/{m['scored']}</td>
           {err_cell}
           <td style="text-align:right">{m['avg_elapsed']:.1f}s</td>
@@ -959,6 +1216,9 @@ def write_html_report(
         font-size: 0.9em; }}
   td {{ padding: 8px 12px; border-bottom: 1px solid #ddd; font-size: 0.9em; }}
   tr:hover {{ filter: brightness(0.95); }}
+  .g-on {{ color:#0f5132; font-weight:bold; }}
+  .g-off {{ color:#b02a37; font-weight:bold; }}
+  .g-unk {{ color:#999; }}
   .legend {{ display: flex; gap: 15px; margin: 15px 0; font-size: 0.85em; }}
   .legend-item {{ display: flex; align-items: center; gap: 5px; }}
   .legend-swatch {{ width: 20px; height: 20px; border-radius: 3px;
@@ -1000,7 +1260,9 @@ def write_html_report(
 <table>
 <thead>
 <tr>
-  <th>#</th><th>Strategy</th><th>Accuracy</th><th>F1</th>
+  <th>#</th><th>Strategy</th><th>Gate</th><th>Recheck</th>
+  <th>Accuracy</th><th>F1</th>
+  <th>AnsAcc</th><th>FalseRef</th><th>RefRecall</th><th>Halluc</th>
   <th>Correct</th><th>Errors</th><th>Avg Time</th><th>Single-Page</th><th>Cross-Page</th>
   <th>Unanswerable</th>
 </tr>
@@ -1272,6 +1534,11 @@ def main() -> None:
             f"time: {m['avg_elapsed']:.1f}s{err_suffix})"
         )
     print("=" * 72)
+
+    # --- Gate x Recheck factorial, if the run set has all four cells ---
+    for line in gating_factorial_summary(all_metrics):
+        print(line)
+
     print(f"\nFull report: {text_path}")
     print(f"HTML report: {html_path}")
 

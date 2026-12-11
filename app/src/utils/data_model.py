@@ -46,6 +46,16 @@ class QuestionRequest(BaseModel):
     use_question_decomposition: bool = False  # Option to decompose complex questions into sub-questions
     use_structured_context: bool = True  # Option to use XML-structured context (False = flat text)
     use_neo4j_enrichment: bool = True  # Option to enrich original Qdrant regions with Neo4j parent/caption/footnote
+    use_evidence_gate: bool = True  # Predicate E: the evidence-strength check that
+    #   switches the system prompt between "answer it" and "refuse if not found".
+    #   True (default) reproduces every previously published run unchanged.
+    #   False forces the gate off, so the model always gets the neutral refusal
+    #   rule and is never told that evidence is present.
+    use_recheck: bool = True  # [RE-CHECK] second-pass regeneration. When the model
+    #   refuses despite strong evidence, re-prompt once with an insistent
+    #   "the context DOES contain it" instruction.
+    #   Controls ONLY the re-prompt: setting it False leaves `use_evidence_gate`
+    #   untouched, so the two mechanisms can be ablated independently.
     answer_format: Optional[str] = None  # Expected answer format: 'Int', 'Float', 'List', 'Str', 'None'
 
 
